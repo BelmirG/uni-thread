@@ -31,7 +31,9 @@ class FakeLLM:
 
     def __init__(self, summary: str = "Students discussed this topic.", extra_topics: list[str] | None = None,
                  skip_first_describe: bool = False, invented_complaints: list[str] | None = None,
-                 describe_keys_by_name: bool = False, complaint_title: str = ""):
+                 describe_keys_by_name: bool = False, complaint_title: str = "",
+                 extra_rules: list[tuple] | None = None):
+        self.rules = (extra_rules or []) + RULES
         self.summary = summary
         self.describe_keys_by_name = describe_keys_by_name   # the real model sometimes does this
         self.complaint_title = complaint_title
@@ -44,11 +46,11 @@ class FakeLLM:
         self.seen_inputs.append(user)
         if system.startswith("TASK: discover"):
             text = user.lower()
-            hits = [r for r in RULES if r[0] in text]
+            hits = [r for r in self.rules if r[0] in text]
             return {"topics": [r[1] for r in hits] + self.extra_topics, "complaints": [r[2] for r in hits if r[2]]}
         if system.startswith("TASK: consolidate"):
             complaints = [l[2:] for l in user.split("CANDIDATE COMPLAINTS:\n", 1)[1].splitlines() if l.startswith("- ")]
-            area = {r[2]: r[4] for r in RULES if r[2]}
+            area = {r[2]: r[4] for r in self.rules if r[2]}
             return {"complaints": [{"problem": c, "area": area.get(c, "Other")} for c in complaints]
                     + [{"problem": p, "area": "Other"} for p in self.invented_complaints]}
         if system.startswith("TASK: describe"):
@@ -74,7 +76,7 @@ class FakeLLM:
         lines = ["Here you go:"]  # chatter around the answer must be ignored, not break parsing
         for line in user.split("POSTS:\n", 1)[1].splitlines():
             ref, text = line.split(" ", 1)
-            rule = next((r for r in RULES if r[0] in text.lower()), None)
+            rule = next((r for r in self.rules if r[0] in text.lower()), None)
             t = topics.get(rule[1], 0) if rule else 0
             c = complaints.get(rule[2], 0) if rule and rule[2] else 0
             lines.append(f"{ref} {t} {c} {rule[3] if rule else 'neu'}")
@@ -254,7 +256,7 @@ async def test_vague_catch_all_topics_are_never_ranked(make_user, db, monkeypatc
 
 
 async def test_topics_and_complaints_answer_different_questions(make_user, db, monkeypatch):
-    """A subject that is almost all complaints is listed under complaints only."""
+    """A complaint subject (Wi-Fi) is listed under complaints only, never as a topic."""
     monkeypatch.setattr(settings, "pulse_min_students", 3)
     week = _fresh_week()
     for s in await _students(make_user, 4):
@@ -264,8 +266,54 @@ async def test_topics_and_complaints_answer_different_questions(make_user, db, m
     await runner.run_report(week, FakeLLM())
     r = (await db.execute(select(PulseReport).where(PulseReport.week_start == week))).scalar_one().report
     assert [t["name"] for t in r["topics"]] == ["Spring Festival"]
-    assert "Campus Wi-Fi" in r["complaint_topics"]
     assert r["complaints"][0]["problem"] == "Library Wi-Fi keeps disconnecting"
+    assert "complaint_topics" not in r
+
+
+async def test_complaint_posts_never_count_toward_a_topic(make_user, db, monkeypatch):
+    """Festival complaints go to complaints; the topic counts (and describes) only the discussion."""
+    monkeypatch.setattr(settings, "pulse_min_students", 3)
+    week = _fresh_week()
+    for s in await _students(make_user, 4):
+        await _post(db, s, "the festival lineup looks great", _in_week(week))
+    for s in await _students(make_user, 2):
+        await _post(db, s, "festival tickets sold out, bad organisation", _in_week(week))
+    llm = FakeLLM(extra_rules=[("tickets sold out", "Spring Festival", "Festival tickets sold out", "neg", "Student Services")])
+    await runner.run_report(week, llm)
+    r = (await db.execute(select(PulseReport).where(PulseReport.week_start == week))).scalar_one().report
+    festival = r["topics"][0]
+    assert festival["name"] == "Spring Festival" and festival["students"] == 4 and festival["mood"] == "positive"
+    described = next(i for i in llm.seen_inputs if "Spring Festival" in i and "sample" in i.lower())
+    assert "sold out" not in described
+
+
+def test_complaint_fragments_below_threshold_are_folded_together():
+    from app.core.pulse.pipeline import Cluster, merge_fragments
+
+    def cluster(name, area, students):
+        c = Cluster(name, area=area)
+        for s in students:
+            c.students.add(s)
+            c.posts += 1
+        return c
+
+    clusters = {c.name: c for c in [
+        cluster("Shuttle bus is overcrowded", "Transport", range(0, 7)),
+        cluster("Not enough morning shuttles", "Transport", range(5, 11)),
+        cluster("Dorm heating is off", "Housing & Dorms", range(20, 32)),
+        cluster("Dorm room assignments are late", "Housing & Dorms", range(40, 52)),
+        cluster("Grades posted late", "Academics & Exams", range(60, 64)),
+    ]}
+    merged = merge_fragments(clusters, min_students=10)
+    assert len(merged["Shuttle bus is overcrowded"].students) == 11     # two halves of one problem
+    assert "Dorm heating is off" in merged and "Dorm room assignments are late" in merged  # both big: kept apart
+    assert "Grades posted late" in merged                               # "late" alone is not a shared subject
+
+    topics = {c.name: c for c in [cluster("Internships", "Other", range(0, 8)),
+                                   cluster("Summer Internships", "Other", range(6, 11)),
+                                   cluster("Football", "Other", range(20, 26))]}
+    merged = merge_fragments(topics, min_students=10)
+    assert len(merged["Internships"].students) == 11 and "Football" in merged
 
 
 async def test_items_come_with_details_and_requests(make_user, db, monkeypatch):
@@ -420,3 +468,31 @@ async def test_generate_validates_week_and_is_audited(client_for, make_user, db,
         AdminAction.action == "generate_pulse_report", AdminAction.actor_username == admin.username,
     ))).scalar_one_or_none()
     assert logged is not None
+
+
+async def test_dropped_complaint_is_restored_even_if_it_shares_a_generic_word():
+    """The model dropped "midterms clash"; a restore must not be blocked just because
+    "...came out late" shares the word "late" with "Shuttle bus is packed and late"."""
+    from app.core.pulse.pipeline import consolidate_complaints
+
+    async def call(stage, system, user, schema):
+        return {"complaints": [{"problem": "Shuttle bus is packed and late", "area": "Transport"}]}
+
+    batches = [["Shuttle bus is packed", "Midterm exams clash and the schedule came out late"],
+               ["Bus is late again", "Midterm exams clash again"]]
+    problems = [p for p, _ in await consolidate_complaints(call, batches, [])]
+    assert problems[0] == "Shuttle bus is packed and late"
+    assert any("midterm" in p.lower() for p in problems)
+
+
+def test_copied_prompt_examples_are_discarded():
+    import asyncio
+    from app.core.pulse.pipeline import PulseItem, discover
+
+    async def call(stage, system, user, schema):
+        return {"topics": ["Chess Tournament", "Career Fair"],
+                "complaints": ["Vending machines keep taking money", "Library wifi drops"]}
+
+    items = [PulseItem(ref="P1", student="S1", source="feed", text="career fair was great")]
+    topics, complaints = asyncio.run(discover(call, items))
+    assert topics == [["Career Fair"]] and complaints == [["Library wifi drops"]]

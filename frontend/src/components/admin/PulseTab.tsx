@@ -24,7 +24,6 @@ interface PulseReportData {
   week_start: string; week_end: string; min_students: number;
   topics: PulseTopic[]; complaints: PulseComplaint[];
   going_well: { name: string; students: number; summary: string; points?: string[] }[];
-  complaint_topics?: string[];
   hidden_below_threshold: { topics: number; complaints: number };
 }
 interface PulseStats {
@@ -94,7 +93,6 @@ function asText(row: PulseRow): string {
       `   ${t.summary}`, ...bullets(t.points),
     ]),
   ];
-  if (r.complaint_topics?.length) lines.push(`   (Also discussed, mainly as complaints: ${r.complaint_topics.join(", ")})`);
   lines.push("", "TOP COMPLAINTS — problems students want fixed");
   for (const c of r.complaints) {
     lines.push(
@@ -321,11 +319,6 @@ export default function PulseTab() {
                 <Points points={t.points} />
               </Row>
             ))}
-            {!!report.complaint_topics?.length && (
-              <p className="text-xs text-on-surface-variant pt-1 border-t border-outline-variant/40">
-                Also discussed, mainly as complaints (see below): {report.complaint_topics.join(", ")}
-              </p>
-            )}
           </Section>
 
           <Section

@@ -50,8 +50,6 @@ async def main(weeks: int) -> None:
                 print(f"  topic {t['rank']}: {t['name']} ({t['students']} students, {t['mood']}, {t['trend']})", flush=True)
             for c in r["complaints"]:
                 print(f"  complaint {c['rank']}: {c['problem']} [{c['area']}] ({c['students']} students, {c['trend']})", flush=True)
-            if r.get("complaint_topics"):
-                print(f"  mainly complaints: {', '.join(r['complaint_topics'])}", flush=True)
     finally:
         await redis.delete(LOCK_KEY)
 

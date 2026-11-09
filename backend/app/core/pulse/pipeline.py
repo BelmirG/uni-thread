@@ -53,6 +53,11 @@ _NO_NAMES = "Never include names of people (students or staff) anywhere in your 
 # Examples in prompts are deliberately about things that never occur in the data
 # (chess, vending machines): a small model copies examples into its answers, and
 # a copied example must be obviously out of place rather than a plausible fake complaint.
+# Verbatim copies are also thrown away in code (seen in most discover batches).
+PROMPT_EXAMPLES = {
+    "chess tournament", "lecture recordings", "vending machines keep taking money",
+    "vending machines keep taking money without giving snacks", "vending machine issues",
+}
 DISCOVER_SYSTEM = f"""TASK: discover
 Read these student posts and list:
 - topics: EVERY distinct subject that more than one post discusses — events, studies, plans, opportunities,
@@ -96,6 +101,7 @@ For each topic, using its sample posts, write:
 - summary: one neutral sentence (at most 25 words) saying what students are discussing.
 - points: 2-4 short bullet points (at most 20 words each) with the concrete details of the discussion:
   what is happening, what students ask, share or recommend, their opinions and plans.
+Problems students want the university to fix are reported separately as complaints, so leave them out.
 {_DETAIL_RULES}"""
 
 DESCRIBE_COMPLAINTS_SYSTEM = f"""TASK: describe-complaints
@@ -109,9 +115,10 @@ For each complaint, using its sample posts, write:
 - request: what students are asking the university to do, at most 15 words, or "" if they don't say.
 {_DETAIL_RULES}"""
 
-# A subject whose posts are mostly complaints is shown only under complaints,
-# so the two sections answer different questions.
-COMPLAINT_TOPIC_SHARE = 0.7
+# Topics answer "what are students talking about?", complaints "what do they want fixed?".
+# Complaint posts never count toward a topic, and a subject where at least half the
+# posts are complaints (Wi-Fi, cafeteria prices) is shown only under complaints.
+COMPLAINT_TOPIC_SHARE = 0.5
 SAMPLES_PER_ITEM = 10
 
 _STR_LIST = {"type": "array", "items": {"type": "string"}}
@@ -164,18 +171,28 @@ class Cluster:
     area: str = "Other"
     students: set[str] = field(default_factory=set)
     posts: int = 0
+    # Topics only: posts on this subject that were complaints. They are counted
+    # under complaints, not here, so a topic's counts and details reflect discussion.
     complaint_posts: int = 0
     sentiments: Counter = field(default_factory=Counter)
     # One post per student: the model describes what *several* students said,
     # and no single student can dominate (or be traced through) the details.
     by_student: dict[str, str] = field(default_factory=dict)
 
-    def add(self, item: PulseItem, sentiment: str, *, is_complaint: bool = False) -> None:
+    def add(self, item: PulseItem, sentiment: str, *, sample: bool = True) -> None:
         self.students.add(item.student)
         self.posts += 1
-        self.complaint_posts += is_complaint
         self.sentiments[sentiment] += 1
-        self.by_student.setdefault(item.student, item.text[:200])
+        if sample:
+            self.by_student.setdefault(item.student, item.text[:200])
+
+    def absorb(self, other: "Cluster") -> None:
+        self.students |= other.students
+        self.posts += other.posts
+        self.complaint_posts += other.complaint_posts
+        self.sentiments.update(other.sentiments)
+        for student, text in other.by_student.items():
+            self.by_student.setdefault(student, text)
 
     def samples(self, n: int = SAMPLES_PER_ITEM) -> list[str]:
         texts = list(self.by_student.values())
@@ -186,7 +203,8 @@ class Cluster:
 
     @property
     def complaint_share(self) -> float:
-        return self.complaint_posts / self.posts if self.posts else 0.0
+        total = self.posts + self.complaint_posts
+        return self.complaint_posts / total if total else 0.0
 
 
 def _label(text, limit: int) -> str:
@@ -225,8 +243,10 @@ async def discover(call: _Calls, items: list[PulseItem]) -> tuple[list[list[str]
         batch = items[i:i + DISCOVER_CHUNK]
         user = "POSTS:\n" + "\n".join(f"- {it.text[:TEXT_FOR_DISCOVERY]}" for it in batch)
         data = await call("discover", DISCOVER_SYSTEM, user, _DISCOVER_SCHEMA)
-        topic_batches.append([t for t in (_label(x, 40) for x in data.get("topics", [])) if t and not _is_catch_all(t)])
-        complaint_batches.append([c for c in (_label(x, 90) for x in data.get("complaints", [])) if c])
+        topic_batches.append([t for t in (_label(x, 40) for x in data.get("topics", []))
+                              if t and not _is_catch_all(t) and t.casefold() not in PROMPT_EXAMPLES])
+        complaint_batches.append([c for c in (_label(x, 90) for x in data.get("complaints", []))
+                                  if c and c.casefold() not in PROMPT_EXAMPLES])
     return topic_batches, complaint_batches
 
 
@@ -315,7 +335,9 @@ async def consolidate_complaints(
     for g in _group(batches, _shares_words):
         # Restore only subjects nothing in the list covers yet — restoring a rephrased
         # duplicate would split one problem's posts in two, below the threshold.
-        if len(g["batches"]) >= 2 and not any(_shares_words(p, n, 1) for p, _ in final for n in g["names"]):
+        # Compared on subject words: "Midterm schedule published late" is not covered
+        # by "Shuttle bus is packed and late".
+        if len(g["batches"]) >= 2 and not any(_subject(p) & _subject(n) for p, _ in final for n in g["names"]):
             final.append((concise(_representative(g["names"])), "Other"))
     return final[:MAX_COMPLAINTS]
 
@@ -447,6 +469,42 @@ def match_previous(names: list[str], previous: list[str]) -> dict[str, str]:
     return mapping
 
 
+# Words that say *how* something is wrong rather than *what* — two complaints sharing
+# only one of these ("late") are not about the same thing.
+_NOT_A_SUBJECT = {_stem(w) for w in """
+    late slow high low many much no lack poor bad issue problem student time day week class need more less
+    long often always never get make crazy broken work full university campus during after before every it
+    its their our we they can cannot dont doesnt enough nothing anything working down off up out new so
+    """.split()}
+
+
+def _subject(name: str) -> set[str]:
+    return _tokens(name) - _NOT_A_SUBJECT
+
+
+def merge_fragments(clusters: dict[str, Cluster], min_students: int) -> dict[str, Cluster]:
+    """A small model often splits one problem across several statements ("Shuttle is
+    packed", "Not enough morning shuttles"), so each part falls under the threshold and
+    the problem vanishes from the report. A part below the threshold is folded into the
+    closest complaint about the same subject and area. Complaints that are big enough
+    on their own are never merged with each other, so distinct problems stay distinct."""
+    kept: list[Cluster] = []
+    for c in sorted(clusters.values(), key=lambda c: (len(c.students), c.posts), reverse=True):
+        if len(c.students) < min_students:
+            subject = _subject(c.name)
+            shared, target = max(
+                ((len(subject & _subject(k.name)), k) for k in kept if c.area == k.area or "Other" in (c.area, k.area)),
+                key=lambda pair: pair[0], default=(0, None),
+            )
+            if shared:
+                target.absorb(c)
+                if target.area == "Other":
+                    target.area = c.area
+                continue
+        kept.append(c)
+    return {c.name: c for c in kept}
+
+
 def rank(clusters: dict[str, Cluster], min_students: int) -> tuple[list[Cluster], int]:
     """Clusters with at least `min_students` distinct students, biggest first,
     plus how many smaller ones were withheld for privacy."""
@@ -562,20 +620,32 @@ async def build_report(
             continue
         if a.topic:
             name = topic_alias.get(a.topic, a.topic)
-            topics.setdefault(name, Cluster(name)).add(item, a.sentiment, is_complaint=bool(a.complaint))
+            cluster = topics.setdefault(name, Cluster(name))
+            # A complaint is frustration about a problem. A neutral post the model tied to
+            # a complaint is ambiguous (often a question that mentions the subject), so it
+            # still counts as discussion; only clearly negative complaints move out.
+            if a.complaint and a.sentiment == "negative":
+                cluster.complaint_posts += 1   # counted under complaints instead
+            else:
+                # ...but is never shown to the model as an example of the discussion,
+                # so a topic's description doesn't drift into complaints.
+                cluster.add(item, a.sentiment, sample=not a.complaint)
         if a.complaint:
             name = complaint_alias.get(a.complaint, a.complaint)
             area = area_of.get(a.complaint, "Other")
-            complaints.setdefault(name, Cluster(name, area=area)).add(item, a.sentiment, is_complaint=True)
+            complaints.setdefault(name, Cluster(name, area=area)).add(item, a.sentiment)
 
+    topics = merge_fragments({n: c for n, c in topics.items() if c.complaint_share < COMPLAINT_TOPIC_SHARE}, min_students)
+    complaints = merge_fragments(complaints, min_students)
     ranked_topics, hidden_topics = rank(topics, min_students)
     ranked_complaints, hidden_complaints = rank(complaints, min_students)
-    # Topics answer "what are students talking about?"; a subject that is almost
-    # entirely complaints is already covered under complaints, so it moves there.
-    discussion = [c for c in ranked_topics if c.complaint_share < COMPLAINT_TOPIC_SHARE]
-    complaint_heavy = [c for c in ranked_topics if c.complaint_share >= COMPLAINT_TOPIC_SHARE]
-    top_topics, top_complaints = discussion[:5], ranked_complaints[:5]
-    going_well = [c for c in discussion if mood(c.sentiments) == "positive"][:2]
+    top_topics, top_complaints = ranked_topics[:5], ranked_complaints[:5]
+    # "Going well" never names a subject that is also a top complaint this week
+    # (upbeat study tips about "Midterms" next to "Three midterms on one day").
+    going_well = [
+        c for c in ranked_topics if mood(c.sentiments) == "positive"
+        and not any(_subject(c.name) & _subject(k.name) for k in top_complaints)
+    ][:2]
 
     # 5. describe each item shown: summary + concrete points (+ what students ask for)
     to_describe = top_topics + [c for c in going_well if c not in top_topics]
@@ -633,7 +703,6 @@ async def build_report(
              **{k: v for k, v in details(topic_details, c).items() if k in ("summary", "points")}}
             for c in going_well
         ],
-        "complaint_topics": [clean(c.name) for c in complaint_heavy],
         "hidden_below_threshold": {"topics": hidden_topics, "complaints": hidden_complaints},
         # Every item that met the threshold (names + counts only), so next week can
         # compute trends and reuse names. Same privacy level as the visible list.
